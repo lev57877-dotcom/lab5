@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.idea/
+.venv/
+.pytest_cache/
+logs/
+exports/
+*.tmp

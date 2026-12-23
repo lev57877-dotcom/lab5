@@ -181,3 +181,46 @@ def test_high_scores_generator():
     assert len(results) == 1
     assert results[0].score == 90
 
+
+
+def add_second_laboratory(course, max_score=200):
+    course.add_laboratory(
+        Laboratory("lab_02", "Циклы", "Циклы", max_score, date(2026, 10, 20))
+    )
+
+
+def test_score_limit_depends_on_laboratory():
+    course = create_course()
+    add_second_laboratory(course)
+
+    assert course.submit("s001", "lab_02", 150).score == 150
+
+
+def test_average_of_two_laboratories():
+    course = create_course()
+    add_second_laboratory(course)
+    course.submit("s001", "lab_01", 70)
+    course.submit("s001", "lab_02", 100)
+
+    statistics = course.get_student_statistics("s001")
+
+    assert statistics["average_result"] == pytest.approx(85)
+
+
+def test_rating_keeps_equal_leaders():
+    course = create_course()
+    course.add_student(Student("s002", "Борис", "P3120"))
+    course.submit("s001", "lab_01", 80)
+    course.submit("s002", "lab_01", 80)
+
+    rating = course.get_rating(1)
+
+    assert [place for place, _ in rating] == [1, 1]
+
+
+def test_course_special_methods():
+    course = create_course()
+
+    assert len(course) == 1
+    assert "s001" in course
+    assert [student.student_id for student in course] == ["s001"]

@@ -4,3 +4,7 @@ class CourseTrackerError(Exception):
 
 class ValidationError(CourseTrackerError):
     pass
+
+
+class StorageError(CourseTrackerError):
+    pass

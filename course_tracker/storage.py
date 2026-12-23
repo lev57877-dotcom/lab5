@@ -6,7 +6,8 @@ from datetime import date, datetime
 
 from course_tracker.course import Course
 from course_tracker.models import Student, Laboratory, Submission
-from course_tracker.exceptions import ValidationError
+from course_tracker.exceptions import StorageError, ValidationError
+from course_tracker.decorators import log_operation
 
 
 def course_to_dict(course):
@@ -49,24 +50,15 @@ def course_to_dict(course):
     }
 
 
-def save_course(course, file_path):
+def atomic_write(file_path, write):
+    """Пишет во временный файл и только потом заменяет им настоящий."""
     path = Path(file_path)
-
     path.parent.mkdir(parents=True, exist_ok=True)
-
     temp_path = path.with_name(path.name + ".tmp")
 
-    data = course_to_dict(course)
-
     try:
-        with open(temp_path, "w", encoding="utf-8") as file:
-            json.dump(
-                data,
-                file,
-                ensure_ascii=False,
-                indent=4
-            )
-
+        with open(temp_path, "w", encoding="utf-8", newline="") as file:
+            write(file)
             file.flush()
             os.fsync(file.fileno())
 
@@ -76,6 +68,15 @@ def save_course(course, file_path):
         if temp_path.exists():
             temp_path.unlink()
 
+
+@log_operation
+def save_course(course, file_path):
+    data = course_to_dict(course)
+
+    atomic_write(
+        file_path,
+        lambda file: json.dump(data, file, ensure_ascii=False, indent=4)
+    )
 
 
 def course_from_dict(data):
@@ -107,6 +108,14 @@ def course_from_dict(data):
         course.add_laboratory(lab)
 
     for item in data["submissions"]:
+        if item["student_id"] not in course.students:
+            raise ValidationError("Студент попытки не найден")
+
+        if item["laboratory_id"] not in course.laboratories:
+            raise ValidationError("Лабораторная попытки не найдена")
+
+        lab = course.laboratories[item["laboratory_id"]]
+
         submission = Submission(
             student_id=item["student_id"],
             laboratory_id=item["laboratory_id"],
@@ -116,33 +125,27 @@ def course_from_dict(data):
                 item["submitted_at"]
             ),
             comment=item["comment"],
-            status=item["status"]
+            status=item["status"],
+            max_score=lab.max_score
         )
-
-        if submission.student_id not in course.students:
-            raise ValidationError("Студент попытки не найден")
-
-        if submission.laboratory_id not in course.laboratories:
-            raise ValidationError("Лабораторная попытки не найдена")
-
-        lab = course.laboratories[submission.laboratory_id]
-
-        if submission.score > lab.max_score:
-            raise ValidationError("Результат превышает максимум лабораторной")
 
         course.submissions.append(submission)
 
     return course
 
 
+@log_operation
 def load_course(file_path):
     path = Path(file_path)
 
     if not path.exists():
         return Course()
 
-    with open(path, "r", encoding="utf-8") as file:
-        data = json.load(file)
+    try:
+        with open(path, "r", encoding="utf-8") as file:
+            data = json.load(file)
 
-    return course_from_dict(data)
+        return course_from_dict(data)
 
+    except (ValueError, KeyError, TypeError, AttributeError, ValidationError) as error:
+        raise StorageError(f"Файл {path} повреждён: {error}") from error

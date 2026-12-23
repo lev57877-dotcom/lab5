@@ -1,5 +1,6 @@
 from course_tracker.models import Student, Laboratory, Submission
 from course_tracker.exceptions import ValidationError
+from course_tracker.decorators import log_operation
 
 from course_tracker.iterators import SubmissionHistory
 
@@ -14,6 +15,43 @@ class Course:
 
         self._snapshots = []
         self._undo_stack = []
+
+    # Специальные методы: len(course), "s001" in course, for student in course
+    def __len__(self):
+        return len(self.students)
+
+    def __contains__(self, student_id):
+        return student_id in self.students
+
+    def __iter__(self):
+        return iter(self.students.values())
+
+    def get_student(self, student_id):
+        if student_id not in self.students:
+            raise ValidationError("Студент не найден")
+        return self.students[student_id]
+
+    def get_laboratory(self, laboratory_id):
+        if laboratory_id not in self.laboratories:
+            raise ValidationError("Лабораторная работа не найдена")
+        return self.laboratories[laboratory_id]
+
+    def list_students(self, sort_by="name"):
+        keys = {
+            "name": lambda student: student.full_name.lower(),
+            "group": lambda student: (student.group.lower(), student.full_name.lower()),
+            "id": lambda student: student.student_id,
+        }
+        if sort_by not in keys:
+            raise ValidationError("Сортировка: name, group или id")
+        return sorted(self.students.values(), key=keys[sort_by])
+
+    def list_laboratories(self):
+        return sorted(self.laboratories.values(), key=lambda lab: lab.title.lower())
+
+    @log_operation
+    def set_student_active(self, student_id, is_active):
+        self.get_student(student_id).is_active = is_active
 
     def add_student(self, student):
         if not isinstance(student, Student):
@@ -39,6 +77,7 @@ class Course:
         return laboratory
 
 
+    @log_operation
     def submit(self, student_id, laboratory_id, score, comment=""):
         if student_id not in self.students:
             raise ValidationError("Студент не найден")
@@ -67,7 +106,8 @@ class Course:
             laboratory_id=laboratory_id,
             attempt=attempt_number,
             score=score,
-            comment=comment
+            comment=comment,
+            max_score=laboratory.max_score
         )
 
         if submission.score > laboratory.max_score:
@@ -114,50 +154,123 @@ class Course:
 
 
     def get_student_statistics(self, student_id):
-        if student_id not in self.students:
-            raise ValidationError("Студент не найден")
-
+        student = self.get_student(student_id)
         history = self.get_student_history(student_id)
 
-        best_scores = {}
-        completed_labs = set()
+        progress = {
+            lab_id: {
+                "attempts": 0,
+                "best": None,
+                "max_score": lab.max_score,
+                "accepted": False,
+            }
+            for lab_id, lab in self.laboratories.items()
+        }
 
         for submission in history:
-            lab_id = submission.laboratory_id
-
-            if lab_id not in best_scores:
-                best_scores[lab_id] = submission.score
-            else:
-                best_scores[lab_id] = max(
-                    best_scores[lab_id],
-                    submission.score
-                )
-
+            item = progress[submission.laboratory_id]
+            item["attempts"] += 1
+            if item["best"] is None or submission.score > item["best"]:
+                item["best"] = submission.score
             if submission.status == "accepted":
-                completed_labs.add(lab_id)
+                item["accepted"] = True
 
-        best_result = max(best_scores.values(), default=0)
-
-        average_result = (
-            sum(best_scores.values()) / len(best_scores)
-            if best_scores else 0
-        )
-
-        missing_labs = [
-            lab_id
-            for lab_id in self.laboratories
-            if lab_id not in completed_labs
-        ]
+        done = [item for item in progress.values() if item["best"] is not None]
+        best = max(done, key=lambda item: item["best"], default=None)
 
         return {
-            "student": self.students[student_id],
+            "student": student,
             "attempts": len(history),
-            "best_result": best_result,
-            "average_result": average_result,
-            "completed": len(completed_labs),
+            "best_result": best["best"] if best else 0,
+            "best_max_score": best["max_score"] if best else 0,
+            "average_result": (
+                sum(item["best"] for item in done) / len(done) if done else 0
+            ),
+            "completed": sum(item["accepted"] for item in progress.values()),
             "total": len(self.laboratories),
-            "missing": missing_labs
+            "missing": [
+                lab_id for lab_id, item in progress.items() if not item["accepted"]
+            ],
+            "progress": progress,
         }
+
+
+    def get_lab_statistics(self, laboratory_id):
+        laboratory = self.get_laboratory(laboratory_id)
+        submissions = [
+            submission
+            for submission in self.submissions
+            if submission.laboratory_id == laboratory_id
+        ]
+        scores = [submission.score for submission in submissions]
+
+        # Диапазоны в процентах от максимального балла работы
+        distribution = {"0-49%": 0, "50-69%": 0, "70-84%": 0, "85-100%": 0}
+        for score in scores:
+            percent = score / laboratory.max_score * 100
+            if percent < 50:
+                distribution["0-49%"] += 1
+            elif percent < 70:
+                distribution["50-69%"] += 1
+            elif percent < 85:
+                distribution["70-84%"] += 1
+            else:
+                distribution["85-100%"] += 1
+
+        return {
+            "laboratory": laboratory,
+            "submissions": submissions,
+            "best_result": max(scores, default=0),
+            "average_result": sum(scores) / len(scores) if scores else 0,
+            "distribution": distribution,
+        }
+
+
+    def get_rating(self, count):
+        """Первые count мест. Равные результаты делят одно место."""
+        if count <= 0:
+            raise ValidationError("Количество должно быть положительным")
+
+        results = sorted(
+            (self.get_student_statistics(student_id) for student_id in self.students),
+            key=lambda stats: stats["average_result"],
+            reverse=True,
+        )
+
+        rating = []
+        place = 0
+        previous = None
+
+        for stats in results:
+            # round убирает погрешности вещественных чисел при сравнении
+            average = round(stats["average_result"], 6)
+            if average != previous:
+                place += 1
+                previous = average
+            if place > count:
+                break
+            rating.append((place, stats))
+
+        return rating
+
+
+    def iter_report_rows(self):
+        """Генератор строк отчёта: по одной на студента."""
+        for student_id in self.students:
+            stats = self.get_student_statistics(student_id)
+            student = stats["student"]
+            yield {
+                "student_id": student.student_id,
+                "full_name": student.full_name,
+                "group": student.group,
+                "is_active": student.is_active,
+                "attempts": stats["attempts"],
+                "completed": stats["completed"],
+                "total": stats["total"],
+                "best_result": stats["best_result"],
+                "average_result": round(stats["average_result"], 2),
+                "missing": stats["missing"],
+            }
 
 
     def get_group_statistics(self, group):
@@ -181,6 +294,7 @@ class Course:
 
 
 
+    @log_operation
     def update_submission_status(
         self,
         student_id,
@@ -263,6 +377,7 @@ class Course:
 
         return snapshot
 
+    @log_operation
     def restore_snapshot(self, snapshot=None):
         if snapshot is None:
             if not self._snapshots:
@@ -272,6 +387,7 @@ class Course:
 
         self._restore_state(snapshot)
 
+    @log_operation
     def undo(self):
         if not self._undo_stack:
             raise ValidationError("Нет изменений для отмены")

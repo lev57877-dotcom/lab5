@@ -1,0 +1,6 @@
+student_id,laboratory_id,score,comment,status
+s003,lab_01,91,Импорт,accepted
+s004,lab_02,40,Импорт,
+s004,lab_02,500,Слишком много,
+s999,lab_01,50,Нет студента,
+s003,lab_02,abc,Не число,

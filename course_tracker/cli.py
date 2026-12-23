@@ -1,14 +1,23 @@
+import csv
+import logging
 import shlex
 from datetime import date
 
-from course_tracker.course import Course
 from course_tracker.models import Student, Laboratory
 from course_tracker.storage import load_course, save_course
 from course_tracker.transactions import transaction
-from course_tracker.exceptions import ValidationError
+from course_tracker.exceptions import CourseTrackerError
+from course_tracker.import_export import (
+    export_csv,
+    export_json,
+    import_students,
+    import_submissions,
+)
+from course_tracker.memory import memory_info, memory_profile
 
 
 DATA_FILE = "data/course.json"
+logger = logging.getLogger("course_tracker")
 
 
 class CourseTrackerCLI:
@@ -27,6 +36,9 @@ class CourseTrackerCLI:
             "snapshot": self.snapshot_command,
             "undo": self.undo_command,
             "save": self.save_command,
+            "import": self.import_command,
+            "export": self.export_command,
+            "memory": self.memory_command,
             "exit": self.exit_command,
         }
 
@@ -37,7 +49,7 @@ class CourseTrackerCLI:
         while True:
             try:
                 line = input("\ncourse-tracker> ")
-            except EOFError:
+            except (EOFError, KeyboardInterrupt):
                 print()
                 self.save_command([])
                 break
@@ -59,53 +71,63 @@ class CourseTrackerCLI:
                 print("Неизвестная команда. Введите help.")
                 continue
 
+            logger.info("Команда: %s", line)
+
             try:
                 should_continue = handler(args)
                 if not should_continue:
                     break
-            except ValidationError as error:
+            except CourseTrackerError as error:
+                logger.warning("%s", error)
                 print(f"Ошибка: {error}")
-            except KeyError as error:
-                print(f"Не найден объект: {error}")
-            except (TypeError, ValueError) as error:
-                print(f"Некорректные аргументы команды: {error}")
+            except (TypeError, ValueError, csv.Error) as error:
+                logger.warning("%s", error)
+                print(f"Некорректные данные: {error}")
             except OSError as error:
+                logger.error("%s", error)
                 print(f"Ошибка работы с файлом: {error}")
 
     def help_command(self, args):
         print("""
-Основные команды:
+Команды и примеры:
 
 help
 exit
 save
 
-student add ID "Имя" GROUP
-student list
-student show ID
-student deactivate ID
-student activate ID
-student search QUERY
+student add s001 "Анна Смирнова" P3120
+student list [name|group|id]
+student show s001
+student deactivate s001
+student activate s001
+student search смир
 
-lab add ID "Название" MAX_SCORE YYYY-MM-DD TAGS
+lab add lab_01 "Базовые типы" 100 2026-10-15 python,types ["Описание"]
 lab list
-lab show ID
-lab search QUERY
+lab show lab_01
+lab search python
 
-submit STUDENT_ID LAB_ID SCORE "Комментарий"
-submission accept STUDENT_ID LAB_ID ATTEMPT
-submission reject STUDENT_ID LAB_ID ATTEMPT "Комментарий"
-history STUDENT_ID
+submit s001 lab_01 87.5 "Первая попытка"
+submission accept s001 lab_01 1
+submission reject s001 lab_01 1 "Не пройдены проверки"
+history s001
 
-report student STUDENT_ID
-report group GROUP
-report lab LAB_ID
+report student s001
+report group P3120
+report lab lab_01
 report missing
-top COUNT
+top 5
+
+import students data/students.csv
+import submissions data/submissions.csv
+export json exports/report.json
+export csv exports/report.csv
 
 snapshot create
 snapshot restore
 undo
+memory
+memory profile
         """)
         return True
 
@@ -133,10 +155,12 @@ undo
             print(f"Студент {student.student_id} добавлен.")
 
         elif action == "list":
-            students = sorted(
-                self.course.students.values(),
-                key=lambda student: student.full_name.lower()
-            )
+            if len(args) > 2:
+                print("Формат: student list [name|group|id]")
+                return True
+
+            sort_by = args[1] if len(args) == 2 else "name"
+            students = self.course.list_students(sort_by)
 
             if not students:
                 print("Студентов пока нет.")
@@ -155,7 +179,7 @@ undo
                 print("Формат: student show ID")
                 return True
 
-            student = self.course.students[args[1]]
+            student = self.course.get_student(args[1])
             print(f"ID: {student.student_id}")
             print(f"Имя: {student.full_name}")
             print(f"Группа: {student.group}")
@@ -168,8 +192,7 @@ undo
                 return True
 
             with transaction(self.course):
-                student = self.course.students[args[1]]
-                student.is_active = action == "activate"
+                self.course.set_student_active(args[1], action == "activate")
 
             print("Статус студента обновлён.")
 
@@ -202,10 +225,10 @@ undo
         action = args[0].lower()
 
         if action == "add":
-            if len(args) != 6:
+            if len(args) not in {6, 7}:
                 print(
                     'Формат: lab add ID "Название" '
-                    'MAX_SCORE YYYY-MM-DD TAG1,TAG2'
+                    'MAX_SCORE YYYY-MM-DD TAG1,TAG2 ["Описание"]'
                 )
                 return True
 
@@ -213,12 +236,13 @@ undo
             title = args[2]
             max_score = float(args[3])
             due_date = date.fromisoformat(args[4])
-            tags = set(args[5].split(","))
+            tags = args[5].split(",")
+            description = args[6] if len(args) == 7 else ""
 
             laboratory = Laboratory(
                 laboratory_id=laboratory_id,
                 title=title,
-                description=title,
+                description=description,
                 max_score=max_score,
                 due_date=due_date,
                 tags=tags
@@ -230,10 +254,7 @@ undo
             print(f"Лабораторная работа {laboratory_id} добавлена.")
 
         elif action == "list":
-            laboratories = sorted(
-                self.course.laboratories.values(),
-                key=lambda lab: lab.title.lower()
-            )
+            laboratories = self.course.list_laboratories()
 
             if not laboratories:
                 print("Лабораторных работ пока нет.")
@@ -252,7 +273,7 @@ undo
                 print("Формат: lab show ID")
                 return True
 
-            lab = self.course.laboratories[args[1]]
+            lab = self.course.get_laboratory(args[1])
             print(f"ID: {lab.laboratory_id}")
             print(f"Название: {lab.title}")
             print(f"Описание: {lab.description}")
@@ -380,12 +401,21 @@ undo
             print(f"\n{student.full_name}")
             print(f"Группа: {student.group}")
             print(f"Количество попыток: {stats['attempts']}")
+            print(f"Выполнено работ: {stats['completed']}/{stats['total']}")
             print(
-                f"Выполнено работ: "
-                f"{stats['completed']}/{stats['total']}"
+                f"Лучший результат: "
+                f"{stats['best_result']:.2f}/{stats['best_max_score']:g}"
             )
-            print(f"Лучший результат: {stats['best_result']:.2f}")
             print(f"Средний результат: {stats['average_result']:.2f}")
+
+            print("Прогресс по работам:")
+            for lab_id, item in stats["progress"].items():
+                best = "—" if item["best"] is None else f"{item['best']:g}"
+                state = "принята" if item["accepted"] else "не сдана"
+                print(
+                    f"  {lab_id}: {best}/{item['max_score']:g}, "
+                    f"попыток {item['attempts']}, {state}"
+                )
 
             if stats["missing"]:
                 print("Не сданы:", ", ".join(stats["missing"]))
@@ -407,6 +437,8 @@ undo
                 print(
                     f"{student.full_name} | "
                     f"Работы: {stats['completed']}/{stats['total']} | "
+                    f"Попытки: {stats['attempts']} | "
+                    f"Лучший: {stats['best_result']:.2f} | "
                     f"Средний балл: {stats['average_result']:.2f}"
                 )
 
@@ -415,18 +447,19 @@ undo
                 print("Формат: report lab LAB_ID")
                 return True
 
-            lab_id = args[1]
-            if lab_id not in self.course.laboratories:
-                raise ValidationError("Лабораторная работа не найдена")
+            stats = self.course.get_lab_statistics(args[1])
+            lab = stats["laboratory"]
 
-            submissions = [
-                submission for submission in self.course.submissions
-                if submission.laboratory_id == lab_id
-            ]
+            print(f"Лабораторная: {lab.laboratory_id} — {lab.title}")
+            print(f"Количество попыток: {len(stats['submissions'])}")
+            print(f"Лучший результат: {stats['best_result']:.2f}/{lab.max_score:g}")
+            print(f"Средний результат: {stats['average_result']:.2f}")
 
-            print(f"Лабораторная: {lab_id}")
-            print(f"Количество попыток: {len(submissions)}")
-            for submission in submissions:
+            print("Распределение результатов:")
+            for name, amount in stats["distribution"].items():
+                print(f"  {name}: {amount}")
+
+            for submission in stats["submissions"]:
                 print(
                     f"{submission.student_id} | "
                     f"{submission.score:g} | {submission.status}"
@@ -460,28 +493,14 @@ undo
             print("Формат: top COUNT")
             return True
 
-        count = int(args[0])
-        if count <= 0:
-            print("Количество должно быть положительным.")
-            return True
+        rating = self.course.get_rating(int(args[0]))
 
-        results = [
-            self.course.get_student_statistics(student_id)
-            for student_id in self.course.students
-        ]
-        results.sort(
-            key=lambda stats: stats["average_result"],
-            reverse=True
-        )
-
-        if not results:
+        if not rating:
             print("Студентов пока нет.")
-            return True
 
-        for position, stats in enumerate(results[:count], start=1):
-            student = stats["student"]
+        for place, stats in rating:
             print(
-                f"{position}. {student.full_name} — "
+                f"{place}. {stats['student'].full_name} — "
                 f"{stats['average_result']:.2f}"
             )
 
@@ -496,7 +515,8 @@ undo
             self.course.create_snapshot()
             print("Снимок состояния создан.")
         elif args[0] == "restore":
-            self.course.restore_snapshot()
+            with transaction(self.course):
+                self.course.restore_snapshot()
             print("Последний снимок восстановлен.")
         else:
             print("Неизвестная команда snapshot.")
@@ -510,6 +530,66 @@ undo
 
         self.course.undo()
         print("Последнее изменение отменено.")
+        return True
+
+    def import_command(self, args):
+        importers = {
+            "students": import_students,
+            "submissions": import_submissions,
+        }
+        if len(args) != 2 or args[0] not in importers:
+            print("Формат: import students|submissions ПУТЬ")
+            return True
+
+        # Транзакция: undo отменит весь импорт целиком
+        with transaction(self.course):
+            accepted, errors = importers[args[0]](self.course, args[1])
+
+        print(f"Принято записей: {accepted}")
+        print(f"Отклонено записей: {len(errors)}")
+        for error in errors:
+            print(f"  {error}")
+
+        return True
+
+    def export_command(self, args):
+        exporters = {"json": export_json, "csv": export_csv}
+        if len(args) != 2 or args[0] not in exporters:
+            print("Формат: export json|csv ПУТЬ")
+            return True
+
+        exporters[args[0]](self.course, args[1])
+        print(f"Отчёт сохранён: {args[1]}")
+        return True
+
+    def memory_command(self, args):
+        if args == ["profile"]:
+            statistics, list_peak, generator_peak = memory_profile()
+            print("Строки кода, занимающие больше всего памяти:")
+            for item in statistics:
+                print(f"  {item}")
+            print("10000 строк отчёта:")
+            print(f"  списком: {list_peak} байт")
+            print(f"  генератором: {generator_peak} байт")
+
+        elif not args:
+            info = memory_info(self.course)
+            print(f"Студенты: {info['students']}")
+            print(f"Работы: {info['laboratories']}")
+            print(f"Попытки: {info['submissions']}")
+            print("Размер внешних коллекций (sys.getsizeof):")
+            print(f"  students: {info['students_size']} байт")
+            print(f"  laboratories: {info['laboratories_size']} байт")
+            print(f"  submissions: {info['submissions_size']} байт")
+            print(f"Текущая память: {info['current']} байт")
+            print(f"Пиковая память: {info['peak']} байт")
+            print("Отчёт по текущим данным:")
+            print(f"  списком: {info['list_peak']} байт")
+            print(f"  генератором: {info['generator_peak']} байт")
+
+        else:
+            print("Формат: memory или memory profile")
+
         return True
 
     def save_command(self, args):

@@ -13,4 +13,6 @@ def transaction(course):
         raise
 
     else:
-        course._undo_stack.append(snapshot)
+        # Если ничего не изменилось, отменять нечего.
+        if course._capture_state() != snapshot:
+            course._undo_stack.append(snapshot)

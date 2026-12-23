@@ -1,4 +1,5 @@
-from dataclasses import dataclass, field
+import math
+from dataclasses import InitVar, dataclass, field
 from datetime import date, datetime
 
 from course_tracker.exceptions import ValidationError
@@ -44,12 +45,14 @@ class Laboratory:
         if not self.title or not self.title.strip():
             raise ValidationError("Название не может быть пустым")
 
-        if self.max_score <= 0:
+        if not math.isfinite(self.max_score) or self.max_score <= 0:
             raise ValidationError("Максимальный результат должен быть положительным")
 
         normalized_tags = set()
 
-        for tag in self.tags:
+        tags = list(self.tags)
+
+        for tag in tags:
             tag = tag.strip().lower()
 
             if not tag:
@@ -57,7 +60,7 @@ class Laboratory:
 
             normalized_tags.add(tag)
 
-        if len(normalized_tags) != len(self.tags):
+        if len(normalized_tags) != len(tags):
             raise ValidationError("Теги не должны повторяться")
 
         self.tags = normalized_tags
@@ -74,8 +77,9 @@ class Submission:
     submitted_at: datetime = field(default_factory=datetime.now)
     comment: str = ""
     status: str = "submitted"
+    max_score: InitVar[float] = 100
 
-    def __post_init__(self):
+    def __post_init__(self, max_score):
         if not self.student_id or not self.student_id.strip():
             raise ValidationError("ID студента не может быть пустым")
 
@@ -91,8 +95,8 @@ class Submission:
         if not isinstance(self.score, (int, float)) or isinstance(self.score, bool):
             raise ValidationError("Результат должен быть числом")
 
-        if not 0 <= self.score <= 100:
-            raise ValidationError("Результат должен находиться от 0 до 100")
+        if not 0 <= self.score <= max_score:
+            raise ValidationError(f"Результат должен находиться от 0 до {max_score:g}")
 
         if self.status not in {"submitted", "accepted", "rejected"}:
             raise ValidationError("Неизвестный статус попытки")
